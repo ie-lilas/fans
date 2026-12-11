@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fan::{self, Fan, Session};
-use crate::smc::{Bus, Result, Smc, message};
+use crate::fan::{self, Speed};
+use crate::smc::{Result, Smc, message};
+
+mod background;
 
 const DEFAULT_SECONDS: u32 = 60;
 const USAGE: &str = "\
@@ -18,22 +20,24 @@ fans — control Mac fans using AppleSMC
 
 Usage:
   fans [status]                                  Show fan RPM and mode
-  sudo fans set <fan|all> <rpm> [--seconds <n>]    Hold a target (default 60 seconds)
+  sudo fans set <fan|all> <speed> [-t <seconds>]   Hold a target in the background
   sudo fans auto [fan|all]                       Return fans to macOS (default all)
   fans --help
   fans --version
 
-Fan numbers start at 0. Ctrl-C ends a manual session early.
+Fan numbers start at 0. The default duration is 60 seconds.
+Speed can be RPM, min, max, or a percentage of each fan's maximum (e.g. 60%).
+Use -t 0 for no time limit. Run sudo fans auto to end a session.
 ";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Command {
     Help,
     Version,
     Status,
     Set {
         fan: Option<u8>,
-        rpm: u16,
+        speed: Speed,
         seconds: u32,
     },
     Auto {
@@ -52,15 +56,10 @@ fn fan_id(text: &str) -> std::result::Result<Option<u8>, String> {
 }
 
 fn parse(args: &[&str]) -> std::result::Result<Command, String> {
-    let set = |fan: &str, rpm: &str, seconds: u32| {
-        let rpm = rpm
-            .parse::<u16>()
-            .ok()
-            .filter(|&rpm| rpm > 0)
-            .ok_or_else(|| "RPM must be a positive integer up to 65535".to_string())?;
+    let set = |fan: &str, speed: &str, seconds: u32| {
         Ok(Command::Set {
             fan: fan_id(fan)?,
-            rpm,
+            speed: speed.parse()?,
             seconds,
         })
     };
@@ -70,14 +69,12 @@ fn parse(args: &[&str]) -> std::result::Result<Command, String> {
         [] | ["status"] => Ok(Command::Status),
         ["auto"] => Ok(Command::Auto { fan: None }),
         ["auto", fan] => Ok(Command::Auto { fan: fan_id(fan)? }),
-        ["set", fan, rpm] => set(fan, rpm, DEFAULT_SECONDS),
-        ["set", fan, rpm, "--seconds", seconds] => {
+        ["set", fan, speed] => set(fan, speed, DEFAULT_SECONDS),
+        ["set", fan, speed, "-t", seconds] => {
             let seconds = seconds
                 .parse::<u32>()
-                .ok()
-                .filter(|&seconds| seconds > 0)
-                .ok_or_else(|| "--seconds must be a positive integer".to_string())?;
-            set(fan, rpm, seconds)
+                .map_err(|_| "-t requires a non-negative integer number of seconds".to_string())?;
+            set(fan, speed, seconds)
         }
         _ => Err("invalid arguments".into()),
     }
@@ -125,12 +122,17 @@ fn install_signal_handlers() -> Result<()> {
     Ok(())
 }
 
-fn lock_writes() -> Result<File> {
+fn require_root() -> Result<()> {
     if unsafe { geteuid() } != 0 {
         return Err(message(
             "changing fan control requires root; run this command with sudo",
         ));
     }
+    Ok(())
+}
+
+fn try_lock_writes() -> Result<Option<File>> {
+    require_root()?;
     // Share the lock with builds distributed under the previous name.
     let lock = File::options()
         .write(true)
@@ -143,13 +145,27 @@ fn lock_writes() -> Result<File> {
     if unsafe { flock(lock.as_raw_fd(), 2 | 4) } != 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::WouldBlock {
-            return Err(message(
-                "another fans command controls the fans; stop it with Ctrl-C first",
-            ));
+            return Ok(None);
         }
         return Err(message(format!("could not lock fan control: {error}")));
     }
-    Ok(lock)
+    Ok(Some(lock))
+}
+
+fn lock_writes() -> Result<File> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if let Some(lock) = try_lock_writes()? {
+            return Ok(lock);
+        }
+        if Instant::now() >= deadline {
+            return Err(message(
+                "another fans session is active; run sudo fans auto first",
+            ));
+        }
+        // A finishing worker may have restored the mode but still be clearing Ftst.
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn output(text: &str) -> Result<()> {
@@ -157,44 +173,6 @@ fn output(text: &str) -> Result<()> {
     writeln!(stdout, "{text}")
         .and_then(|()| stdout.flush())
         .map_err(|error| message(format!("could not write output: {error}")))
-}
-
-fn hold(bus: &impl Bus, all: &[Fan], selected: &[Fan], rpm: u16, seconds: u32) -> Result<()> {
-    install_signal_handlers()?;
-    let mut session = Session::new(bus);
-    let operation = (|| {
-        if !session.start(all, selected, rpm, || stop_signal() != 0)? {
-            return Ok(());
-        }
-        session.verify(rpm)?;
-        let start = Instant::now();
-        let duration = Duration::from_secs(u64::from(seconds));
-        let mut last_check = start;
-        output(&format!(
-            "Holding {rpm} RPM for {seconds} s. Press Ctrl-C to restore automatic control."
-        ))?;
-        while stop_signal() == 0 {
-            let remaining = duration.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                break;
-            }
-            if last_check.elapsed() >= Duration::from_secs(1) {
-                session.verify(rpm)?;
-                last_check = Instant::now();
-            }
-            thread::sleep(remaining.min(Duration::from_millis(100)));
-        }
-        Ok(())
-    })();
-    let cleanup = session.finish();
-    match (operation, cleanup) {
-        (Ok(()), Ok(())) => output("Automatic fan control restored."),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(cleanup)) => Err(message(format!("{cleanup}; run sudo fans auto"))),
-        (Err(error), Err(cleanup)) => {
-            Err(message(format!("{error}; {cleanup}; run sudo fans auto")))
-        }
-    }
 }
 
 fn run(command: Command) -> Result<()> {
@@ -211,18 +189,38 @@ fn run(command: Command) -> Result<()> {
             fan::status(&bus, &fans, &mut io::stdout().lock())
         }
         Command::Auto { fan } => {
-            let _lock = lock_writes()?;
-            let bus = Smc::open()?;
-            let fans = fan::discover(&bus)?;
-            let selected = fan::select(&fans, fan)?;
-            fan::automatic(&bus, selected, fan.is_none())?;
+            let lock = match try_lock_writes()? {
+                Some(lock) => Some(lock),
+                None if background::automatic(fan)? => None,
+                None => Some(lock_writes()?),
+            };
+            if let Some(_lock) = lock {
+                let bus = Smc::open()?;
+                let fans = fan::discover(&bus)?;
+                let selected = fan::select(&fans, fan)?;
+                fan::automatic(&bus, selected, fan.is_none())?;
+            }
             output("Automatic fan control restored.")
         }
-        Command::Set { fan, rpm, seconds } => {
-            let _lock = lock_writes()?;
-            let bus = Smc::open()?;
-            let fans = fan::discover(&bus)?;
-            hold(&bus, &fans, fan::select(&fans, fan)?, rpm, seconds)
+        Command::Set {
+            fan,
+            speed,
+            seconds,
+        } => {
+            require_root()?;
+            background::start(fan, speed, seconds)?;
+            let duration = if seconds == 0 {
+                "until automatic control is restored".into()
+            } else {
+                format!("for {seconds} s")
+            };
+            let target = match speed {
+                Speed::Rpm(rpm) => format!("{rpm} RPM"),
+                _ => speed.to_string(),
+            };
+            output(&format!(
+                "Starting fan target {target} in the background {duration}. Run sudo fans auto to stop."
+            ))
         }
     }
 }
@@ -230,6 +228,9 @@ fn run(command: Command) -> Result<()> {
 pub fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let args: Option<Vec<&str>> = args.iter().map(|arg| arg.to_str()).collect();
+    if let Some([background::WORKER_ARG, fan, speed, time]) = args.as_deref() {
+        return background::worker(fan, speed, time);
+    }
     let command = args
         .as_deref()
         .ok_or_else(|| "arguments must be valid UTF-8".into())
@@ -240,7 +241,6 @@ pub fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Ok(command) => match run(command) {
-            Ok(()) if stop_signal() != 0 => ExitCode::from(128 + stop_signal() as u8),
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("fans: {error}");
@@ -253,7 +253,6 @@ pub fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fan::tests::SimulatedSmc;
 
     #[test]
     fn terminal_signals_are_unblocked_even_if_the_launcher_blocked_them() {
@@ -271,14 +270,46 @@ mod tests {
     }
 
     #[test]
-    fn timed_hold_returns_the_fan_to_automatic() {
-        let bus = SimulatedSmc::two_fans();
-        let fans = fan::discover(&bus).unwrap();
-        hold(&bus, &fans, &fans[..1], 3100, 1).unwrap();
-        assert_eq!(bus.read(*b"F0md").unwrap().data[0], 0);
-        assert_eq!(
-            bus.read(*b"F0Tg").unwrap().data[..4],
-            3100.0f32.to_le_bytes()
-        );
+    fn time_option_accepts_zero_and_positive_seconds() {
+        for (input, seconds) in [
+            (vec!["set", "0", "3100"], 60),
+            (vec!["set", "0", "3100", "-t", "0"], 0),
+            (vec!["set", "0", "3100", "-t", "180"], 180),
+        ] {
+            assert_eq!(
+                parse(&input).unwrap(),
+                Command::Set {
+                    fan: Some(0),
+                    speed: Speed::Rpm(3100),
+                    seconds
+                }
+            );
+        }
+        assert!(parse(&["set", "0", "3100", "-t", "-1"]).is_err());
+        assert!(parse(&["set", "0", "3100", "--seconds", "30"]).is_err());
+    }
+
+    #[test]
+    fn set_accepts_named_and_percentage_speeds() {
+        for (argument, speed) in [
+            ("min", Speed::Min),
+            ("max", Speed::Max),
+            ("60%", Speed::Percent(60.0)),
+            ("62.5%", Speed::Percent(62.5)),
+            ("100%", Speed::Percent(100.0)),
+        ] {
+            assert_eq!(
+                parse(&["set", "all", argument, "-t", "0"]).unwrap(),
+                Command::Set {
+                    fan: None,
+                    speed,
+                    seconds: 0
+                }
+            );
+            assert_eq!(speed.to_string().parse::<Speed>().unwrap(), speed);
+        }
+        for invalid in ["0%", "-1%", "101%", "%", "NaN%", "inf%"] {
+            assert!(parse(&["set", "all", invalid]).is_err());
+        }
     }
 }

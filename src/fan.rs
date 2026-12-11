@@ -1,12 +1,58 @@
+use std::fmt;
 use std::io::Write;
+use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::smc::{Bus, Key, Result, Value, message, name};
 
 const FORCE: Key = *b"FS! ";
-const TEST: Key = *b"Ftst";
+pub const TEST: Key = *b"Ftst";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Speed {
+    Rpm(u16),
+    Min,
+    Max,
+    Percent(f64),
+}
+
+impl FromStr for Speed {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        match text {
+            "min" => Ok(Self::Min),
+            "max" => Ok(Self::Max),
+            _ => match text.strip_suffix('%') {
+                Some(percent) => percent
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|&percent| percent > 0.0 && percent <= 100.0)
+                    .map(Self::Percent)
+                    .ok_or_else(|| "percentage must be greater than 0 and at most 100".into()),
+                None => text
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&rpm| rpm > 0)
+                    .map(Self::Rpm)
+                    .ok_or_else(|| "speed must be a positive integer RPM up to 65535, min, max, or a percentage".into()),
+            },
+        }
+    }
+}
+
+impl fmt::Display for Speed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rpm(rpm) => write!(f, "{rpm}"),
+            Self::Min => f.write_str("min"),
+            Self::Max => f.write_str("max"),
+            Self::Percent(percent) => write!(f, "{percent}%"),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ModeKey {
@@ -64,13 +110,16 @@ fn rpm(value: Value) -> Result<f32> {
     }
 }
 
-fn encode_rpm(mut value: Value, target: u16) -> Result<Value> {
+fn encode_rpm(mut value: Value, target: f32, min: f32, max: f32) -> Result<Value> {
     match (&value.kind, value.size) {
-        (b"flt ", 4) => value.data[..4].copy_from_slice(&f32::from(target).to_le_bytes()),
+        (b"flt ", 4) => value.data[..4].copy_from_slice(&target.to_le_bytes()),
         (b"fpe2", 2) => {
-            let raw = target
-                .checked_mul(4)
-                .ok_or_else(|| message("RPM exceeds fpe2 capacity"))?;
+            let low = (min * 4.0).ceil().max(1.0);
+            let high = (max * 4.0).floor().min(f32::from(u16::MAX));
+            if low > high || target * 4.0 > f32::from(u16::MAX) {
+                return Err(message("RPM exceeds fpe2 capacity"));
+            }
+            let raw = (target * 4.0).round().clamp(low, high) as u16;
             value.data[..2].copy_from_slice(&raw.to_be_bytes());
         }
         _ => return Err(wrong_type(value)),
@@ -271,8 +320,31 @@ pub fn automatic(bus: &impl Bus, fans: &[Fan], clear_flag: bool) -> Result<()> {
 
 pub struct Session<'a, B: Bus> {
     bus: &'a B,
-    changed: Vec<Fan>,
+    changed: Vec<Target>,
     enabled_test: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Target {
+    fan: Fan,
+    value: Value,
+}
+
+impl Target {
+    fn confirmed(self, bus: &impl Bus) -> Result<bool> {
+        if self.fan.mode_required(bus)? != 1 {
+            return Ok(false);
+        }
+        let actual = rpm(bus.read(self.value.key)?)?;
+        let expected = rpm(self.value)?;
+        // Float targets may be rounded to whole RPM by firmware.
+        let tolerance = if self.value.kind == *b"flt " {
+            0.5
+        } else {
+            0.0
+        };
+        Ok((actual - expected).abs() <= tolerance)
+    }
 }
 
 impl<'a, B: Bus> Session<'a, B> {
@@ -284,13 +356,7 @@ impl<'a, B: Bus> Session<'a, B> {
         }
     }
 
-    pub fn start(
-        &mut self,
-        all: &[Fan],
-        selected: &[Fan],
-        target: u16,
-        stopped: impl Fn() -> bool,
-    ) -> Result<bool> {
+    pub fn prepare(&self, selected: &[Fan], speed: Speed) -> Result<Vec<Target>> {
         if let Some(flag) = self.bus.optional(TEST)? {
             if byte(flag)? != 0 {
                 return Err(message("Ftst is already active; use fans auto to clear it"));
@@ -307,9 +373,15 @@ impl<'a, B: Bus> Session<'a, B> {
                     fan.id
                 )));
             }
-            if target == 0 || !(min..=max).contains(&f32::from(target)) {
+            let target = match speed {
+                Speed::Rpm(rpm) => f32::from(rpm),
+                Speed::Min => min,
+                Speed::Max => max,
+                Speed::Percent(percent) => (f64::from(max) * (percent / 100.0)) as f32,
+            };
+            if target <= 0.0 || !(min..=max).contains(&target) {
                 return Err(message(format!(
-                    "fan {} requires a positive RPM within {min}–{max}",
+                    "fan {} target {target} RPM must be positive and within {min}–{max} RPM",
                     fan.id
                 )));
             }
@@ -319,20 +391,33 @@ impl<'a, B: Bus> Session<'a, B> {
                     fan.id
                 )));
             }
-            targets.push(encode_rpm(self.bus.read(fan_key(fan.id, *b"Tg"))?, target)?);
+            targets.push(Target {
+                fan: *fan,
+                value: encode_rpm(self.bus.read(fan_key(fan.id, *b"Tg"))?, target, min, max)?,
+            });
         }
-        for (fan, value) in selected.iter().zip(targets) {
+        Ok(targets)
+    }
+
+    pub fn apply(
+        &mut self,
+        all: &[Fan],
+        targets: Vec<Target>,
+        stopped: impl Fn() -> bool,
+    ) -> Result<bool> {
+        for target in targets {
+            let fan = target.fan;
             if stopped() {
                 return Ok(false);
             }
             // Track before a mode write, including an ambiguous transport failure.
-            self.changed.push(*fan);
+            self.changed.push(target);
             match fan.write_mode(self.bus, true) {
                 Ok(()) => {}
                 Err(error) if error.busy() && fan.mode_required(self.bus)? == 3 => {
                     self.unlock(all, error)?;
                     let mut accepted = false;
-                    wait_for(Duration::from_secs(10), || {
+                    wait_for(Duration::from_secs(15), || {
                         if stopped() {
                             return Ok(true);
                         }
@@ -360,19 +445,18 @@ impl<'a, B: Bus> Session<'a, B> {
             if stopped() {
                 return Ok(false);
             }
-            self.bus.write(value)?;
+            self.bus.write(target.value)?;
             let verified = wait_for(Duration::from_secs(3), || {
-                Ok(stopped()
-                    || (fan.mode_required(self.bus)? == 1
-                        && rpm(self.bus.read(value.key)?)? == f32::from(target)))
+                Ok(stopped() || target.confirmed(self.bus)?)
             })?;
             if stopped() {
                 return Ok(false);
             }
             if !verified {
                 return Err(message(format!(
-                    "fan {} did not confirm the {target} RPM target",
-                    fan.id
+                    "fan {} did not confirm the {} RPM target",
+                    fan.id,
+                    rpm(target.value)?
                 )));
             }
         }
@@ -388,7 +472,7 @@ impl<'a, B: Bus> Session<'a, B> {
             return Err(message("Ftst is already active; use fans auto to clear it"));
         }
         for fan in all {
-            if !self.changed.iter().any(|changed| changed.id == fan.id)
+            if !self.changed.iter().any(|changed| changed.fan.id == fan.id)
                 && !matches!(fan.mode(self.bus)?, Some(0 | 3))
             {
                 return Err(message(format!(
@@ -402,22 +486,47 @@ impl<'a, B: Bus> Session<'a, B> {
         self.bus.write(flag)
     }
 
-    pub fn verify(&self, target: u16) -> Result<()> {
-        for fan in &self.changed {
-            if fan.mode_required(self.bus)? != 1
-                || rpm(self.bus.read(fan_key(fan.id, *b"Tg"))?)? != f32::from(target)
-            {
+    pub fn verify(&self) -> Result<()> {
+        for target in &self.changed {
+            if !target.confirmed(self.bus)? {
                 return Err(message(format!(
-                    "fan {} lost its manual {target} RPM target",
-                    fan.id
+                    "fan {} lost its manual {} RPM target",
+                    target.fan.id,
+                    rpm(target.value)?
                 )));
             }
         }
         Ok(())
     }
 
+    pub fn reapply(
+        &mut self,
+        all: &[Fan],
+        speed: Speed,
+        stopped: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let controlled: Vec<_> = self.changed.iter().map(|target| target.fan).collect();
+        self.finish()?;
+        if stopped() {
+            return Ok(false);
+        }
+        let targets = self.prepare(&controlled, speed)?;
+        self.apply(all, targets, stopped)
+    }
+
+    pub fn release(&mut self, selected: &[Fan], all: bool) -> Result<bool> {
+        let was_selected = |target: &Target| selected.iter().any(|fan| fan.id == target.fan.id);
+        let stopping = self.changed.iter().all(was_selected);
+        automatic(self.bus, selected, stopping && (all || self.enabled_test))?;
+        self.changed.retain(|fan| !was_selected(fan));
+        if stopping {
+            self.enabled_test = false;
+        }
+        Ok(stopping)
+    }
+
     pub fn finish(&mut self) -> Result<()> {
-        let changed = std::mem::take(&mut self.changed);
+        let changed: Vec<_> = self.changed.drain(..).map(|target| target.fan).collect();
         let enabled_test = std::mem::take(&mut self.enabled_test);
         automatic(self.bus, &changed, enabled_test)
     }

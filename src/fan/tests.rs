@@ -88,6 +88,19 @@ impl Bus for SimulatedSmc {
     }
 }
 
+impl<B: Bus> Session<'_, B> {
+    pub(super) fn start_for_test(
+        &mut self,
+        all: &[Fan],
+        selected: &[Fan],
+        target: u16,
+        stopped: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let targets = self.prepare(selected, Speed::Rpm(target))?;
+        self.apply(all, targets, stopped)
+    }
+}
+
 #[test]
 fn status_reads_both_key_spellings_and_reports_parked_fans() {
     let smc = SimulatedSmc::two_fans();
@@ -120,7 +133,11 @@ fn all_speed_is_rejected_before_writes_if_one_fan_cannot_reach_it() {
     smc.set_rpm(*b"F1Mx", 4500.0);
     let fans = discover(&smc).unwrap();
     let mut session = Session::new(&smc);
-    assert!(session.start(&fans, &fans, 5000, || false).is_err());
+    assert!(
+        session
+            .start_for_test(&fans, &fans, 5000, || false)
+            .is_err()
+    );
     session.finish().unwrap();
     assert!(smc.writes.borrow().is_empty());
 }
@@ -132,10 +149,10 @@ fn a_single_fan_is_held_and_restored_without_touching_the_other() {
     let mut session = Session::new(&smc);
     assert!(
         session
-            .start(&fans, select(&fans, Some(1)).unwrap(), 3100, || false)
+            .start_for_test(&fans, select(&fans, Some(1)).unwrap(), 3100, || false)
             .unwrap()
     );
-    session.verify(3100).unwrap();
+    session.verify().unwrap();
     assert_eq!(byte(smc.read(*b"F1Md").unwrap()).unwrap(), 1);
     assert_eq!(rpm(smc.read(*b"F1Tg").unwrap()).unwrap(), 3100.0);
     session.finish().unwrap();
@@ -152,7 +169,9 @@ fn a_failed_target_write_rolls_back_all_changed_modes_and_ftst() {
     smc.reject.set(Some(*b"F1Tg"));
     let fans = discover(&smc).unwrap();
     let mut session = Session::new(&smc);
-    let error = session.start(&fans, &fans, 3000, || false).unwrap_err();
+    let error = session
+        .start_for_test(&fans, &fans, 3000, || false)
+        .unwrap_err();
     assert!(error.to_string().contains("F1Tg"));
     assert_eq!(byte(smc.read(TEST).unwrap()).unwrap(), 1);
     assert_eq!(byte(smc.read(*b"F0md").unwrap()).unwrap(), 1);
@@ -172,7 +191,7 @@ fn cancel_during_unlock_clears_the_flag() {
         let mut session = Session::new(&smc);
         assert!(
             !session
-                .start(&fans, &fans[..1], 3000, || {
+                .start_for_test(&fans, &fans[..1], 3000, || {
                     smc.writes.borrow().contains(&TEST)
                 })
                 .unwrap()
@@ -193,7 +212,11 @@ fn force_mask_preserves_other_fans_and_intel_rpm_round_trips() {
     }
     let fans = discover(&smc).unwrap();
     let mut session = Session::new(&smc);
-    assert!(session.start(&fans, &fans[..1], 2500, || false).unwrap());
+    assert!(
+        session
+            .start_for_test(&fans, &fans[..1], 2500, || false)
+            .unwrap()
+    );
     assert_eq!(mask(smc.read(FORCE).unwrap()).unwrap(), 3);
     assert_eq!(
         &smc.read(*b"F0Tg").unwrap().data[..2],
@@ -214,4 +237,81 @@ fn auto_all_clears_stale_ftst_and_leaves_macos_system_mode() {
     assert_eq!(byte(smc.read(*b"F0md").unwrap()).unwrap(), 0);
     assert_eq!(byte(smc.read(*b"F1Md").unwrap()).unwrap(), 3);
     assert_eq!(*smc.writes.borrow(), [*b"F0md", TEST]);
+}
+
+#[test]
+fn releasing_one_fan_preserves_the_other_until_the_last_release() {
+    let smc = SimulatedSmc::two_fans();
+    smc.set_byte(TEST, 0);
+    smc.set_byte(*b"F0md", 3);
+    smc.set_byte(*b"F1Md", 3);
+    let fans = discover(&smc).unwrap();
+    let mut session = Session::new(&smc);
+    assert!(
+        session
+            .start_for_test(&fans, &fans, 3200, || false)
+            .unwrap()
+    );
+    assert!(!session.release(&fans[..1], false).unwrap());
+    assert_eq!(byte(smc.read(*b"F0md").unwrap()).unwrap(), 0);
+    assert_eq!(byte(smc.read(*b"F1Md").unwrap()).unwrap(), 1);
+    assert_eq!(byte(smc.read(TEST).unwrap()).unwrap(), 1);
+    session.verify().unwrap();
+    assert!(session.release(&fans[1..], false).unwrap());
+    assert_eq!(byte(smc.read(*b"F1Md").unwrap()).unwrap(), 0);
+    assert_eq!(byte(smc.read(TEST).unwrap()).unwrap(), 0);
+}
+
+#[test]
+fn reapplying_an_override_recovers_a_fan_reclaimed_by_macos() {
+    let smc = SimulatedSmc::two_fans();
+    smc.set_byte(TEST, 0);
+    let fans = discover(&smc).unwrap();
+    let mut session = Session::new(&smc);
+    assert!(
+        session
+            .start_for_test(&fans, &fans[..1], 3200, || false)
+            .unwrap()
+    );
+    smc.set_byte(*b"F0md", 3);
+    smc.set_rpm(*b"F0Tg", 0.0);
+    assert!(session.verify().is_err());
+    assert!(session.reapply(&fans, Speed::Rpm(3200), || false).unwrap());
+    session.verify().unwrap();
+    session.finish().unwrap();
+    assert_eq!(byte(smc.read(TEST).unwrap()).unwrap(), 0);
+}
+
+#[test]
+fn minimum_maximum_and_percentage_resolve_independently_for_each_fan() {
+    let smc = SimulatedSmc::two_fans();
+    smc.set_rpm(*b"F0Mx", 5777.0);
+    smc.insert(value(*b"F1Mn", *b"fpe2", &6201u16.to_be_bytes()));
+    smc.insert(value(*b"F1Mx", *b"fpe2", &18801u16.to_be_bytes()));
+    smc.insert(value(*b"F1Tg", *b"fpe2", &[0, 0]));
+    let fans = discover(&smc).unwrap();
+
+    for (speed, expected) in [
+        (Speed::Min, [1300.0, 1550.25]),
+        (Speed::Max, [5777.0, 4700.25]),
+        (Speed::Percent(60.0), [3466.2, 2820.25]),
+    ] {
+        let mut session = Session::new(&smc);
+        let targets = session.prepare(&fans, speed).unwrap();
+        assert!(session.apply(&fans, targets, || false).unwrap());
+        session.verify().unwrap();
+        assert_eq!(rpm(smc.read(*b"F0Tg").unwrap()).unwrap(), expected[0]);
+        assert_eq!(rpm(smc.read(*b"F1Tg").unwrap()).unwrap(), expected[1]);
+        session.finish().unwrap();
+    }
+}
+
+#[test]
+fn a_percentage_below_one_fans_minimum_changes_neither_fan() {
+    let smc = SimulatedSmc::two_fans();
+    smc.set_rpm(*b"F1Mn", 4500.0);
+    let fans = discover(&smc).unwrap();
+    let session = Session::new(&smc);
+    assert!(session.prepare(&fans, Speed::Percent(60.0)).is_err());
+    assert!(smc.writes.borrow().is_empty());
 }
