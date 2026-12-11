@@ -1,0 +1,433 @@
+use std::io::Write;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::smc::{Bus, Key, Result, Value, message, name};
+
+const FORCE: Key = *b"FS! ";
+const TEST: Key = *b"Ftst";
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+enum ModeKey {
+    Individual(Key),
+    Mask(u16),
+}
+
+#[derive(Clone, Copy)]
+pub struct Fan {
+    id: u8,
+    mode_key: Option<ModeKey>,
+}
+
+fn fan_key(id: u8, suffix: [u8; 2]) -> Key {
+    let digit = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[usize::from(id)];
+    [b'F', digit, suffix[0], suffix[1]]
+}
+
+fn wrong_type(value: Value) -> crate::smc::Error {
+    message(format!(
+        "AppleSMC key {} has type {} and length {}",
+        name(value.key),
+        name(value.kind),
+        value.size
+    ))
+}
+
+fn byte(value: Value) -> Result<u8> {
+    match (&value.kind, value.size) {
+        (b"ui8 " | b"flag", 1) => Ok(value.data[0]),
+        _ => Err(wrong_type(value)),
+    }
+}
+
+fn mask(value: Value) -> Result<u16> {
+    match (&value.kind, value.size) {
+        (b"ui16", 2) => Ok(u16::from_be_bytes([value.data[0], value.data[1]])),
+        _ => Err(wrong_type(value)),
+    }
+}
+
+fn rpm(value: Value) -> Result<f32> {
+    let rpm = match (&value.kind, value.size) {
+        (b"flt ", 4) => f32::from_le_bytes(value.data[..4].try_into().unwrap()),
+        (b"fpe2", 2) => f32::from(u16::from_be_bytes([value.data[0], value.data[1]])) / 4.0,
+        _ => return Err(wrong_type(value)),
+    };
+    if rpm.is_finite() && rpm >= 0.0 {
+        Ok(rpm)
+    } else {
+        Err(message(format!(
+            "AppleSMC key {} returned invalid RPM {rpm}",
+            name(value.key)
+        )))
+    }
+}
+
+fn encode_rpm(mut value: Value, target: u16) -> Result<Value> {
+    match (&value.kind, value.size) {
+        (b"flt ", 4) => value.data[..4].copy_from_slice(&f32::from(target).to_le_bytes()),
+        (b"fpe2", 2) => {
+            let raw = target
+                .checked_mul(4)
+                .ok_or_else(|| message("RPM exceeds fpe2 capacity"))?;
+            value.data[..2].copy_from_slice(&raw.to_be_bytes());
+        }
+        _ => return Err(wrong_type(value)),
+    }
+    Ok(value)
+}
+
+pub fn discover(bus: &impl Bus) -> Result<Vec<Fan>> {
+    let count = bus.optional(*b"FNum")?.map(byte).transpose()?.unwrap_or(0);
+    if count > 36 {
+        return Err(message(format!(
+            "AppleSMC reported an unsupported fan count of {count}"
+        )));
+    }
+    (0..count)
+        .map(|id| {
+            let mut mode_key = None;
+            for suffix in [*b"md", *b"Md"] {
+                let key = fan_key(id, suffix);
+                if bus.optional(key)?.is_some() {
+                    mode_key = Some(ModeKey::Individual(key));
+                    break;
+                }
+            }
+            if mode_key.is_none() && id < 16 && bus.optional(FORCE)?.is_some() {
+                mode_key = Some(ModeKey::Mask(1 << id));
+            }
+            Ok(Fan { id, mode_key })
+        })
+        .collect()
+}
+
+impl Fan {
+    fn mode(&self, bus: &impl Bus) -> Result<Option<u8>> {
+        match self.mode_key {
+            Some(ModeKey::Individual(key)) => Ok(Some(byte(bus.read(key)?)?)),
+            Some(ModeKey::Mask(bit)) => Ok(Some(u8::from(mask(bus.read(FORCE)?)? & bit != 0))),
+            None => Ok(None),
+        }
+    }
+
+    fn mode_required(&self, bus: &impl Bus) -> Result<u8> {
+        self.mode(bus)?
+            .ok_or_else(|| message(format!("fan {} has no supported mode key", self.id)))
+    }
+
+    fn write_mode(&self, bus: &impl Bus, manual: bool) -> Result<()> {
+        match self.mode_key {
+            Some(ModeKey::Individual(key)) => {
+                let mut value = bus.read(key)?;
+                byte(value)?;
+                value.data[0] = u8::from(manual);
+                bus.write(value)
+            }
+            Some(ModeKey::Mask(bit)) => {
+                let mut value = bus.read(FORCE)?;
+                let current = mask(value)?;
+                let updated = if manual {
+                    current | bit
+                } else {
+                    current & !bit
+                };
+                value.data[..2].copy_from_slice(&updated.to_be_bytes());
+                bus.write(value)
+            }
+            None => Err(message(format!(
+                "fan {} has no supported mode key",
+                self.id
+            ))),
+        }
+    }
+
+    fn automatic(&self, bus: &impl Bus) -> Result<()> {
+        if matches!(self.mode_required(bus)?, 0 | 3) {
+            return Ok(());
+        }
+        self.write_mode(bus, false)?;
+        if wait_for(Duration::from_secs(2), || {
+            Ok(matches!(self.mode_required(bus)?, 0 | 3))
+        })? {
+            Ok(())
+        } else {
+            Err(message(format!(
+                "fan {} did not return to automatic control",
+                self.id
+            )))
+        }
+    }
+}
+
+pub fn select(fans: &[Fan], id: Option<u8>) -> Result<&[Fan]> {
+    if fans.is_empty() {
+        return Err(message("AppleSMC reports no fans"));
+    }
+    match id {
+        Some(id) => fans.get(usize::from(id)..=usize::from(id)).ok_or_else(|| {
+            message(format!(
+                "fan {id} does not exist (valid indices: 0–{})",
+                fans.len() - 1
+            ))
+        }),
+        None => Ok(fans),
+    }
+}
+
+pub fn status(bus: &impl Bus, fans: &[Fan], output: &mut impl Write) -> Result<()> {
+    fn display_rpm(value: Option<f32>) -> String {
+        value.map_or_else(|| "—".into(), |value| format!("{value:.1}"))
+    }
+
+    if fans.is_empty() {
+        return writeln!(output, "AppleSMC reports no fans")
+            .map_err(|error| message(error.to_string()));
+    }
+    writeln!(
+        output,
+        "{:<4} {:>10} {:>10} {:>10} {:>10}  MODE",
+        "FAN", "RPM", "TARGET", "MIN", "MAX"
+    )
+    .map_err(|error| message(error.to_string()))?;
+    for fan in fans {
+        let field = |suffix| -> Result<String> {
+            Ok(display_rpm(
+                bus.optional(fan_key(fan.id, suffix))?
+                    .map(rpm)
+                    .transpose()?,
+            ))
+        };
+        let mode = match fan.mode(bus)? {
+            Some(0) => "auto".into(),
+            Some(1) => "manual".into(),
+            Some(3) => "system".into(),
+            Some(raw) => format!("unknown ({raw})"),
+            None => "unavailable".into(),
+        };
+        writeln!(
+            output,
+            "{:<4} {:>10} {:>10} {:>10} {:>10}  {mode}",
+            fan.id,
+            field(*b"Ac")?,
+            field(*b"Tg")?,
+            field(*b"Mn")?,
+            field(*b"Mx")?,
+        )
+        .map_err(|error| message(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn wait_for(timeout: Duration, mut condition: impl FnMut() -> Result<bool>) -> Result<bool> {
+    let start = Instant::now();
+    loop {
+        if condition()? {
+            return Ok(true);
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        thread::sleep(remaining.min(POLL_INTERVAL));
+    }
+}
+
+fn clear_test_flag(bus: &impl Bus) -> Result<()> {
+    if let Some(mut value) = bus.optional(TEST)? {
+        if byte(value)? != 0 {
+            value.data[0] = 0;
+            bus.write(value)?;
+            if !wait_for(Duration::from_secs(2), || Ok(byte(bus.read(TEST)?)? == 0))? {
+                return Err(message("AppleSMC did not clear the Ftst diagnostic flag"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn automatic(bus: &impl Bus, fans: &[Fan], clear_flag: bool) -> Result<()> {
+    let mut errors = Vec::new();
+    for fan in fans {
+        if let Err(error) = fan.automatic(bus) {
+            errors.push(format!("fan {}: {error}", fan.id));
+        }
+    }
+    if clear_flag {
+        if let Err(error) = clear_test_flag(bus) {
+            errors.push(format!("Ftst: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(message(format!(
+            "automatic control could not be verified ({})",
+            errors.join(", ")
+        )))
+    }
+}
+
+pub struct Session<'a, B: Bus> {
+    bus: &'a B,
+    changed: Vec<Fan>,
+    enabled_test: bool,
+}
+
+impl<'a, B: Bus> Session<'a, B> {
+    pub fn new(bus: &'a B) -> Self {
+        Self {
+            bus,
+            changed: Vec::new(),
+            enabled_test: false,
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        all: &[Fan],
+        selected: &[Fan],
+        target: u16,
+        stopped: impl Fn() -> bool,
+    ) -> Result<bool> {
+        if let Some(flag) = self.bus.optional(TEST)? {
+            if byte(flag)? != 0 {
+                return Err(message("Ftst is already active; use fans auto to clear it"));
+            }
+        }
+        // Validate every fan before changing any of them.
+        let mut targets = Vec::with_capacity(selected.len());
+        for fan in selected {
+            let min = rpm(self.bus.read(fan_key(fan.id, *b"Mn"))?)?;
+            let max = rpm(self.bus.read(fan_key(fan.id, *b"Mx"))?)?;
+            if !(max > 0.0 && min <= max) {
+                return Err(message(format!(
+                    "fan {} has invalid RPM limits {min}–{max}",
+                    fan.id
+                )));
+            }
+            if target == 0 || !(min..=max).contains(&f32::from(target)) {
+                return Err(message(format!(
+                    "fan {} requires a positive RPM within {min}–{max}",
+                    fan.id
+                )));
+            }
+            if !matches!(fan.mode_required(self.bus)?, 0 | 3) {
+                return Err(message(format!(
+                    "fan {} is already overridden or in an unknown mode; run fans auto first",
+                    fan.id
+                )));
+            }
+            targets.push(encode_rpm(self.bus.read(fan_key(fan.id, *b"Tg"))?, target)?);
+        }
+        for (fan, value) in selected.iter().zip(targets) {
+            if stopped() {
+                return Ok(false);
+            }
+            // Track before a mode write, including an ambiguous transport failure.
+            self.changed.push(*fan);
+            match fan.write_mode(self.bus, true) {
+                Ok(()) => {}
+                Err(error) if error.busy() && fan.mode_required(self.bus)? == 3 => {
+                    self.unlock(all, error)?;
+                    let mut accepted = false;
+                    wait_for(Duration::from_secs(10), || {
+                        if stopped() {
+                            return Ok(true);
+                        }
+                        match fan.write_mode(self.bus, true) {
+                            Ok(()) => {
+                                accepted = true;
+                                Ok(true)
+                            }
+                            Err(error) if error.busy() => Ok(false),
+                            Err(error) => Err(error),
+                        }
+                    })?;
+                    if stopped() {
+                        return Ok(false);
+                    }
+                    if !accepted {
+                        return Err(message(format!(
+                            "macOS did not yield control of fan {}",
+                            fan.id
+                        )));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            if stopped() {
+                return Ok(false);
+            }
+            self.bus.write(value)?;
+            let verified = wait_for(Duration::from_secs(3), || {
+                Ok(stopped()
+                    || (fan.mode_required(self.bus)? == 1
+                        && rpm(self.bus.read(value.key)?)? == f32::from(target)))
+            })?;
+            if stopped() {
+                return Ok(false);
+            }
+            if !verified {
+                return Err(message(format!(
+                    "fan {} did not confirm the {target} RPM target",
+                    fan.id
+                )));
+            }
+        }
+        Ok(true)
+    }
+
+    fn unlock(&mut self, all: &[Fan], refused: crate::smc::Error) -> Result<()> {
+        if self.enabled_test {
+            return Ok(());
+        }
+        let mut flag = self.bus.optional(TEST)?.ok_or(refused)?;
+        if byte(flag)? != 0 {
+            return Err(message("Ftst is already active; use fans auto to clear it"));
+        }
+        for fan in all {
+            if !self.changed.iter().any(|changed| changed.id == fan.id)
+                && !matches!(fan.mode(self.bus)?, Some(0 | 3))
+            {
+                return Err(message(format!(
+                    "fan {} must be under automatic control before using Ftst",
+                    fan.id
+                )));
+            }
+        }
+        flag.data[0] = 1;
+        self.enabled_test = true;
+        self.bus.write(flag)
+    }
+
+    pub fn verify(&self, target: u16) -> Result<()> {
+        for fan in &self.changed {
+            if fan.mode_required(self.bus)? != 1
+                || rpm(self.bus.read(fan_key(fan.id, *b"Tg"))?)? != f32::from(target)
+            {
+                return Err(message(format!(
+                    "fan {} lost its manual {target} RPM target",
+                    fan.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        let changed = std::mem::take(&mut self.changed);
+        let enabled_test = std::mem::take(&mut self.enabled_test);
+        automatic(self.bus, &changed, enabled_test)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+impl<B: Bus> Drop for Session<'_, B> {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
