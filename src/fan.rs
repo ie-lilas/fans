@@ -330,6 +330,12 @@ pub struct Target {
     value: Value,
 }
 
+pub enum Replacement {
+    Applied,
+    KeptPrevious(crate::smc::Error),
+    Stopped,
+}
+
 impl Target {
     fn confirmed(self, bus: &impl Bus) -> Result<bool> {
         if self.fan.mode_required(bus)? != 1 {
@@ -347,26 +353,11 @@ impl Target {
     }
 }
 
-impl<'a, B: Bus> Session<'a, B> {
-    pub fn new(bus: &'a B) -> Self {
-        Self {
-            bus,
-            changed: Vec::new(),
-            enabled_test: false,
-        }
-    }
-
-    pub fn prepare(&self, selected: &[Fan], speed: Speed) -> Result<Vec<Target>> {
-        if let Some(flag) = self.bus.optional(TEST)? {
-            if byte(flag)? != 0 {
-                return Err(message("Ftst is already active; use fans auto to clear it"));
-            }
-        }
-        // Validate every fan before changing any of them.
-        let mut targets = Vec::with_capacity(selected.len());
-        for fan in selected {
-            let min = rpm(self.bus.read(fan_key(fan.id, *b"Mn"))?)?;
-            let max = rpm(self.bus.read(fan_key(fan.id, *b"Mx"))?)?;
+pub fn prepare_targets(bus: &impl Bus, fans: &[Fan], speed: Speed) -> Result<Vec<Target>> {
+    fans.iter()
+        .map(|fan| {
+            let min = rpm(bus.read(fan_key(fan.id, *b"Mn"))?)?;
+            let max = rpm(bus.read(fan_key(fan.id, *b"Mx"))?)?;
             if !(max > 0.0 && min <= max) {
                 return Err(message(format!(
                     "fan {} has invalid RPM limits {min}–{max}",
@@ -385,25 +376,51 @@ impl<'a, B: Bus> Session<'a, B> {
                     fan.id
                 )));
             }
-            if !matches!(fan.mode_required(self.bus)?, 0 | 3) {
+            Ok(Target {
+                fan: *fan,
+                value: encode_rpm(bus.read(fan_key(fan.id, *b"Tg"))?, target, min, max)?,
+            })
+        })
+        .collect()
+}
+
+impl<'a, B: Bus> Session<'a, B> {
+    pub fn new(bus: &'a B) -> Self {
+        Self {
+            bus,
+            changed: Vec::new(),
+            enabled_test: false,
+        }
+    }
+
+    pub fn prepare(&self, selected: &[Fan], speed: Speed) -> Result<Vec<Target>> {
+        self.validate_selected(selected)?;
+        prepare_targets(self.bus, selected, speed)
+    }
+
+    pub fn validate_selected(&self, selected: &[Fan]) -> Result<()> {
+        if !self.enabled_test && self.bus.optional(TEST)?.map(byte).transpose()?.unwrap_or(0) != 0 {
+            return Err(message("Ftst is already active; use fans auto to clear it"));
+        }
+        // Validate every fan before changing any of them.
+        for fan in selected {
+            let mode = fan.mode_required(self.bus)?;
+            let already_controlled = self.changed.iter().any(|target| target.fan.id == fan.id);
+            if !(matches!(mode, 0 | 3) || mode == 1 && already_controlled) {
                 return Err(message(format!(
-                    "fan {} is already overridden or in an unknown mode; run fans auto first",
+                    "fan {} is controlled by another program or in an unknown mode",
                     fan.id
                 )));
             }
-            targets.push(Target {
-                fan: *fan,
-                value: encode_rpm(self.bus.read(fan_key(fan.id, *b"Tg"))?, target, min, max)?,
-            });
         }
-        Ok(targets)
+        Ok(())
     }
 
     pub fn apply(
         &mut self,
         all: &[Fan],
         targets: Vec<Target>,
-        stopped: impl Fn() -> bool,
+        mut stopped: impl FnMut() -> bool,
     ) -> Result<bool> {
         for target in targets {
             let fan = target.fan;
@@ -411,8 +428,20 @@ impl<'a, B: Bus> Session<'a, B> {
                 return Ok(false);
             }
             // Track before a mode write, including an ambiguous transport failure.
-            self.changed.push(target);
-            match fan.write_mode(self.bus, true) {
+            let mode = if let Some(previous) =
+                self.changed.iter_mut().find(|item| item.fan.id == fan.id)
+            {
+                *previous = target;
+                fan.mode_required(self.bus)?
+            } else {
+                self.changed.push(target);
+                0
+            };
+            match if mode == 1 {
+                Ok(())
+            } else {
+                fan.write_mode(self.bus, true)
+            } {
                 Ok(()) => {}
                 Err(error) if error.busy() && fan.mode_required(self.bus)? == 3 => {
                     self.unlock(all, error)?;
@@ -463,6 +492,52 @@ impl<'a, B: Bus> Session<'a, B> {
         Ok(true)
     }
 
+    pub fn replace(
+        &mut self,
+        all: &[Fan],
+        targets: Vec<Target>,
+        mut stopped: impl FnMut() -> bool,
+    ) -> Result<Replacement> {
+        let previous = self.changed.clone();
+        match self.switch_targets(all, targets, &mut stopped) {
+            Ok(true) => Ok(Replacement::Applied),
+            Ok(false) => Ok(Replacement::Stopped),
+            Err(error) if previous.is_empty() => Err(error),
+            Err(error) => match self.switch_targets(all, previous, stopped) {
+                Ok(true) => Ok(Replacement::KeptPrevious(error)),
+                Ok(false) => Ok(Replacement::Stopped),
+                Err(rollback) => Err(message(format!(
+                    "{error}; the previous fan targets could not be restored: {rollback}"
+                ))),
+            },
+        }
+    }
+
+    fn switch_targets(
+        &mut self,
+        all: &[Fan],
+        targets: Vec<Target>,
+        stopped: impl FnMut() -> bool,
+    ) -> Result<bool> {
+        let removed: Vec<_> = self
+            .changed
+            .iter()
+            .filter(|previous| {
+                !targets
+                    .iter()
+                    .any(|target| target.fan.id == previous.fan.id)
+            })
+            .map(|previous| previous.fan)
+            .collect();
+        if !self.apply(all, targets, stopped)? {
+            return Ok(false);
+        }
+        automatic(self.bus, &removed, false)?;
+        self.changed
+            .retain(|target| !removed.iter().any(|fan| fan.id == target.fan.id));
+        Ok(true)
+    }
+
     fn unlock(&mut self, all: &[Fan], refused: crate::smc::Error) -> Result<()> {
         if self.enabled_test {
             return Ok(());
@@ -503,7 +578,7 @@ impl<'a, B: Bus> Session<'a, B> {
         &mut self,
         all: &[Fan],
         speed: Speed,
-        stopped: impl Fn() -> bool,
+        mut stopped: impl FnMut() -> bool,
     ) -> Result<bool> {
         let controlled: Vec<_> = self.changed.iter().map(|target| target.fan).collect();
         self.finish()?;

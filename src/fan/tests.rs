@@ -315,3 +315,53 @@ fn a_percentage_below_one_fans_minimum_changes_neither_fan() {
     assert!(session.prepare(&fans, Speed::Percent(60.0)).is_err());
     assert!(smc.writes.borrow().is_empty());
 }
+
+#[test]
+fn a_replacement_keeps_the_unlock_and_releases_unselected_fans() {
+    let smc = SimulatedSmc::two_fans();
+    smc.set_byte(TEST, 0);
+    smc.set_byte(*b"F0md", 3);
+    smc.set_byte(*b"F1Md", 3);
+    let fans = discover(&smc).unwrap();
+    let mut session = Session::new(&smc);
+    assert!(
+        session
+            .start_for_test(&fans, &fans, 3000, || false)
+            .unwrap()
+    );
+
+    smc.writes.borrow_mut().clear();
+    let targets = session.prepare(&fans[1..], Speed::Rpm(3500)).unwrap();
+    assert!(matches!(
+        session.replace(&fans, targets, || false).unwrap(),
+        Replacement::Applied
+    ));
+    assert_eq!(byte(smc.read(TEST).unwrap()).unwrap(), 1);
+    assert_eq!(byte(smc.read(*b"F0md").unwrap()).unwrap(), 0);
+    assert_eq!(rpm(smc.read(*b"F1Tg").unwrap()).unwrap(), 3500.0);
+    assert_eq!(*smc.writes.borrow(), [*b"F1Tg", *b"F0md"]);
+    session.verify().unwrap();
+}
+
+#[test]
+fn a_replacement_write_failure_restores_the_previous_targets() {
+    let smc = SimulatedSmc::two_fans();
+    let fans = discover(&smc).unwrap();
+    let mut session = Session::new(&smc);
+    assert!(
+        session
+            .start_for_test(&fans, &fans[..1], 3000, || false)
+            .unwrap()
+    );
+
+    let targets = session.prepare(&fans, Speed::Rpm(3500)).unwrap();
+    smc.reject.set(Some(*b"F1Tg"));
+    assert!(matches!(
+        session.replace(&fans, targets, || false).unwrap(),
+        Replacement::KeptPrevious(_)
+    ));
+    assert_eq!(byte(smc.read(*b"F0md").unwrap()).unwrap(), 1);
+    assert_eq!(rpm(smc.read(*b"F0Tg").unwrap()).unwrap(), 3000.0);
+    assert_eq!(byte(smc.read(*b"F1Md").unwrap()).unwrap(), 0);
+    session.verify().unwrap();
+}

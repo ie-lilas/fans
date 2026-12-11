@@ -14,7 +14,8 @@ use crate::smc::{Result, Smc, message};
 
 mod background;
 
-const DEFAULT_SECONDS: u32 = 60;
+const DEFAULT_SECONDS: u32 = 0;
+const BUSY: &str = "another fans session is active";
 const USAGE: &str = "\
 fans — control Mac fans using AppleSMC
 
@@ -25,9 +26,9 @@ Usage:
   fans --help
   fans --version
 
-Fan numbers start at 0. The default duration is 60 seconds.
+Fan numbers start at 0. The default is no time limit.
 Speed can be RPM, min, max, or a percentage of each fan's maximum (e.g. 60%).
-Use -t 0 for no time limit. Run sudo fans auto to end a session.
+A new set replaces the current target. Run sudo fans auto to end a session.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -159,9 +160,7 @@ fn lock_writes() -> Result<File> {
             return Ok(lock);
         }
         if Instant::now() >= deadline {
-            return Err(message(
-                "another fans session is active; run sudo fans auto first",
-            ));
+            return Err(message(BUSY));
         }
         // A finishing worker may have restored the mode but still be clearing Ftst.
         thread::sleep(Duration::from_millis(25));
@@ -208,7 +207,7 @@ fn run(command: Command) -> Result<()> {
             seconds,
         } => {
             require_root()?;
-            background::start(fan, speed, seconds)?;
+            background::set(fan, speed, seconds)?;
             let duration = if seconds == 0 {
                 "until automatic control is restored".into()
             } else {
@@ -219,7 +218,7 @@ fn run(command: Command) -> Result<()> {
                 _ => speed.to_string(),
             };
             output(&format!(
-                "Starting fan target {target} in the background {duration}. Run sudo fans auto to stop."
+                "Setting fan target {target} in the background {duration}. Run sudo fans auto to stop."
             ))
         }
     }
@@ -272,7 +271,7 @@ mod tests {
     #[test]
     fn time_option_accepts_zero_and_positive_seconds() {
         for (input, seconds) in [
-            (vec!["set", "0", "3100"], 60),
+            (vec!["set", "0", "3100"], 0),
             (vec!["set", "0", "3100", "-t", "0"], 0),
             (vec!["set", "0", "3100", "-t", "180"], 180),
         ] {
